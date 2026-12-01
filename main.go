@@ -6,13 +6,16 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	"time"
 	"net/url"
 	"strings"
 	"sync"
 	"bytes"
 	"os"
+	"encoding/json"
 
 	comatproto "github.com/bluesky-social/indigo/api/atproto"
+	_ "github.com/bluesky-social/indigo/api/bsky"
 	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/repo"
 	"github.com/bluesky-social/indigo/xrpc"
@@ -47,6 +50,24 @@ func ResolvePDSEndpoint(ctx context.Context, didStr string) (string, error) {
 	return pdsEndpoint, nil
 }
 
+func resolveHandle(ctx context.Context, handleStr string) (string, error) {
+	handleStr = strings.TrimPrefix(strings.TrimSpace(handleStr), "@")
+
+	handle, err := syntax.ParseHandle(handleStr)
+	if err != nil {
+		return "", fmt.Errorf("invalid handle %q: %w", handleStr, err)
+	}
+
+	dir := identity.DefaultDirectory()
+	ident, err := dir.LookupHandle(ctx, handle.Normalize())
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve handle %s: %w", handle, err)
+	}
+
+	return ident.DID.String(), nil
+}
+
+
 // -------------------- STATE MACHINE --------------------
 type RepoState int
 
@@ -57,18 +78,25 @@ const (
 	StateSynced
 )
 
-// Just for testing a local firehose
+type RecordOp struct {
+	Action string // create, delete, or update
+	Path   string
+	CID    string
+	JSON   string
+}
+
 type CommitEvent struct {
 	DID string
 	Rev string
 	Since string
-	Op  string
+	Ops  []RecordOp // in theory a commit can have many ops, in practice I've only noticed one op per commit
 }
 
 // State machine
 type RepoTracker struct {
 	did	   string
 	pds	   string
+	store  *Store
 	mu     sync.Mutex
 	state  RepoState
 	rev    string // latest rev we've processed; "" if none
@@ -107,16 +135,36 @@ func (t *RepoTracker) FinishBackfill(checkpointRev string) {
 func (t *RepoTracker) ApplyLocked(evt CommitEvent) {
 	// Since revs are lexicographically sorted, we can just use string comparison to determine if the event is new.
 	if evt.Rev <= t.rev {
-		fmt.Printf("skip  rev=%s (already covered, have %s)\n", evt.Rev, t.rev)
+		fmt.Printf("skip  %s rev=%s (already covered, have %s)\n", evt.DID, evt.Rev, t.rev)
 		return
 	}
 
 	// TODO: We're missing something somehow, so we should re backfill
 	if evt.Since != t.rev {
-		log.Printf("gap   rev=%s since=%s but we have %s, would need to re-backfill", evt.Rev, evt.Since, t.rev)
+		log.Printf("gap   %s rev=%s since=%s but we have %s, would need to re-backfill", evt.DID, evt.Rev, evt.Since, t.rev)
 		return
 	}
-	fmt.Printf("apply rev=%s op=%s\n", evt.Rev, evt.Op)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for _, op := range evt.Ops {
+		var err error
+		switch op.Action {
+		case "create", "update":
+			if op.JSON == "" {
+				err = fmt.Errorf("no decoded record for %s", op.Path)
+			} else {
+				err = t.store.UpsertRecord(ctx, evt.DID, op.Path, op.CID, op.JSON, evt.Rev)
+			}
+		case "delete":
+			err = t.store.DeleteRecord(ctx, evt.DID, op.Path)
+		}
+		if err != nil {
+			log.Printf("store %s rev=%s %s %s failed: %v", evt.DID, evt.Rev, op.Action, op.Path, err)
+			return
+		}
+		log.Printf("stored %s %s %s", evt.DID, op.Action, op.Path)
+	}
 	t.rev = evt.Rev
 }
 
@@ -168,20 +216,42 @@ func (t *RepoTracker) Backfill(ctx context.Context) error {
 	}
 
 	checkpointRev := r.SignedCommit().Rev
+	seen := make([]string, 0, 256)
 
 	// Emit every record in the checkpoint.
-	count := 0
+	stored := 0
 	err = r.ForEach(ctx, "", func(path string, c cid.Cid) error {
-		count++
-		log.Printf("backfill record: %s -> %s", path, c)
+		seen = append(seen, path)
+
+		_, rec, err := r.GetRecord(ctx, path)
+		if err != nil {
+			log.Printf("backfill %s: could not decode %s: %v", t.did, path, err)
+			return nil // skip this record, keep walking
+		}
+		b, err := json.Marshal(rec)
+		if err != nil {
+			log.Printf("backfill %s: could not marshal %s: %v", t.did, path, err)
+			return nil
+		}
+
+		// Stamp every record with the checkpoint's rev
+		if err := t.store.UpsertRecord(ctx, t.did, path, c.String(), string(b), checkpointRev); err != nil {
+			return fmt.Errorf("store %s: %w", path, err) // abort the backfill
+		}
+		stored++
 		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("walk repo: %w", err)
 	}
-	log.Printf("backfilled %d records at rev %s", count, checkpointRev)
-
-	// Replay buffered events (skipping stale ones) and go live.
+	
+	// The walk finished cleanly, so `seen` is the complete snapshot. Remove anything else, they are stale (updated when tap wasn't running)
+	pruned, err := t.store.PruneRecords(ctx, t.did, seen, checkpointRev)
+	if err != nil {
+		return fmt.Errorf("prune: %w", err)
+	}
+	log.Printf("backfilled %s: stored %d, pruned %d stale, rev %s", t.did, stored, pruned, checkpointRev)
+	
 	t.FinishBackfill(checkpointRev)
 	ok = true
 	return nil
@@ -238,7 +308,7 @@ func RunPDSStream(ctx context.Context, pds string, trackers map[string]*RepoTrac
 			for _, op := range evt.Ops {
 				ops = append(ops, fmt.Sprintf("%s %s", op.Action, op.Path))
 			}
-			t.HandleEvent(CommitEvent{DID: evt.Repo, Rev: evt.Rev, Since: since, Op: strings.Join(ops, ", ")})
+			t.HandleEvent(CommitEvent{DID: evt.Repo, Rev: evt.Rev, Since: since, Ops: decodeCommitOps(ctx, evt)})
 			return nil
 		},
 	}
@@ -248,11 +318,51 @@ func RunPDSStream(ctx context.Context, pds string, trackers map[string]*RepoTrac
 	return events.HandleRepoStream(ctx, con, sched, logger)
 }
 
+func decodeCommitOps(ctx context.Context, evt *comatproto.SyncSubscribeRepos_Commit) []RecordOp {
+	// Parse the small CAR slice attached to this commit via the blocks field
+	r, err := repo.ReadRepoFromCar(ctx, bytes.NewReader(evt.Blocks))
+	if err != nil {
+		log.Printf("[%s] could not parse blocks for rev %s: %v", evt.Repo, evt.Rev, err)
+	}
+
+	ops := make([]RecordOp, 0, len(evt.Ops))
+	for _, op := range evt.Ops {
+		ro := RecordOp{Action: op.Action, Path: op.Path}
+		if op.Cid != nil {
+			ro.CID = cid.Cid(*op.Cid).String()
+		}
+
+		// Deletes have no record body to decode
+		if op.Action != "delete" && r != nil {
+			_, rec, err := r.GetRecord(ctx, op.Path)
+			if err != nil {
+				log.Printf("[%s] decode %s failed: %v", evt.Repo, op.Path, err)
+			} else if b, err := json.Marshal(rec); err == nil {
+				ro.JSON = string(b)
+			}
+		}
+		ops = append(ops, ro)
+	}
+	return ops
+}
+
 func main() {
 	ctx := context.Background()
+	store, err := NewStore(ctx, "postgres://tap:tap@localhost:5432/tap")
+	if err != nil {
+		log.Fatalf("store: %v", err)
+	}
 
-	dids := []string{
-		"did:plc:ylv5w5tfhnkzg2qfdxztd5yx",
+
+	handles := []string{"neilshahrk.bsky.social", "neilshahrk2.bsky.social"}
+	var dids []string
+	for _, h := range handles {
+		did, err := resolveHandle(ctx, h)
+		if err != nil {
+			log.Printf("skipping %s: %v", h, err)
+			continue
+		}
+		dids = append(dids, did)
 	}
 
 	// Group trackers by PDS.
@@ -266,7 +376,7 @@ func main() {
 		if byPDS[pds] == nil {
 			byPDS[pds] = map[string]*RepoTracker{}
 		}
-		byPDS[pds][did] = &RepoTracker{did: did, pds: pds}
+		byPDS[pds][did] = &RepoTracker{did: did, pds: pds, store: store}
 	}
 
 	// One connection per PDS.
