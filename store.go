@@ -17,14 +17,13 @@ func NewStore(ctx context.Context, connString string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	// pgxpool.New doesn't actually connect, so ping to fail fast
+	// ping to fail fast if we fail to connect to Postgres
 	if err := pool.Ping(ctx); err != nil {
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
 	return &Store{pool: pool}, nil
 }
 
-// "app.bsky.feed.post/3n3l..." -> ("app.bsky.feed.post", "3n3l...")
 func splitPath(path string) (string, string, error) {
 	collection, rkey, ok := strings.Cut(path, "/")
 	if !ok || collection == "" || rkey == "" {
@@ -63,6 +62,7 @@ func (s *Store) DeleteRecord(ctx context.Context, did, path string) error {
 	return err
 }
 
+// Note: a row with a newer rev should not be pruned because it maybe just hasn't been tracked yet.
 func (s *Store) PruneRecords(ctx context.Context, did string, keep []string, maxRev string) (int64, error) {
 	tag, err := s.pool.Exec(ctx, `
 		DELETE FROM records

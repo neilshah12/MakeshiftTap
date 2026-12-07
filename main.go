@@ -50,7 +50,7 @@ func ResolvePDSEndpoint(ctx context.Context, didStr string) (string, error) {
 	return pdsEndpoint, nil
 }
 
-func resolveHandle(ctx context.Context, handleStr string) (string, error) {
+func ResolveHandle(ctx context.Context, handleStr string) (string, error) {
 	handleStr = strings.TrimPrefix(strings.TrimSpace(handleStr), "@")
 
 	handle, err := syntax.ParseHandle(handleStr)
@@ -251,7 +251,7 @@ func (t *RepoTracker) Backfill(ctx context.Context) error {
 		return fmt.Errorf("prune: %w", err)
 	}
 	log.Printf("backfilled %s: stored %d, pruned %d stale, rev %s", t.did, stored, pruned, checkpointRev)
-	
+
 	t.FinishBackfill(checkpointRev)
 	ok = true
 	return nil
@@ -357,7 +357,7 @@ func main() {
 	handles := []string{"neilshahrk.bsky.social", "neilshahrk2.bsky.social"}
 	var dids []string
 	for _, h := range handles {
-		did, err := resolveHandle(ctx, h)
+		did, err := ResolveHandle(ctx, h)
 		if err != nil {
 			log.Printf("skipping %s: %v", h, err)
 			continue
