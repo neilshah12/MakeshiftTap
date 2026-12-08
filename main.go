@@ -95,6 +95,7 @@ type CommitEvent struct {
 // State machine
 type RepoTracker struct {
 	did	   string
+	handle string
 	pds	   string
 	store  *Store
 	mu     sync.Mutex
@@ -175,13 +176,13 @@ func (t *RepoTracker) HandleEvent(evt CommitEvent) {
 
 	switch t.state {
 	case StateBackfilling:
-		log.Printf("Added to buffer, state backfilling, evt=%+v", evt)
 		t.buffer = append(t.buffer, evt)
+		log.Printf("  [%s] backfilling, buffered rev=%s (%d in buffer)", t.handle, evt.Rev, len(t.buffer))
 	case StateSynced:
-		log.Printf("Directly handling because backfill complete %+v", evt)
+		log.Printf("  [%s] synced, applying rev=%s", t.handle, evt.Rev)
 		t.ApplyLocked(evt)
 	case StateNew:
-		log.Printf("Backfill hasn't started yet, ignoring %+v", evt)
+		log.Printf("  [%s] backfill not started, ignoring rev=%s", t.handle, evt.Rev)
 		// TODO: trigger a backfill here asynchronously
 	}
 }
@@ -225,7 +226,7 @@ func (t *RepoTracker) Backfill(ctx context.Context) error {
 
 		_, rec, err := r.GetRecord(ctx, path)
 		if err != nil {
-			log.Printf("backfill %s: could not decode %s: %v", t.did, path, err)
+			// log.Printf("backfill %s: could not decode %s: %v", t.did, path, err)
 			return nil // skip this record, keep walking
 		}
 		b, err := json.Marshal(rec)
@@ -300,6 +301,7 @@ func RunPDSStream(ctx context.Context, pds string, trackers map[string]*RepoTrac
 				// someone else's post, ignore.
 				return nil
 			}
+			log.Printf("incoming commit from '%s' (rev=%s)", t.handle, evt.Rev)
 			since := ""
 			if evt.Since != nil {
 				since = *evt.Since
@@ -346,6 +348,11 @@ func decodeCommitOps(ctx context.Context, evt *comatproto.SyncSubscribeRepos_Com
 	return ops
 }
 
+type account struct {
+	handle string
+	did    string
+}
+
 func main() {
 	ctx := context.Background()
 	store, err := NewStore(ctx, "postgres://tap:tap@localhost:5432/tap")
@@ -353,30 +360,29 @@ func main() {
 		log.Fatalf("store: %v", err)
 	}
 
-
-	handles := []string{"neilshahrk.bsky.social", "neilshahrk2.bsky.social"}
-	var dids []string
+	handles := []string{"neilshahrk.bsky.social", "neilshahrk2.bsky.social", "bsky.app"}
+	var accounts []account
 	for _, h := range handles {
 		did, err := ResolveHandle(ctx, h)
 		if err != nil {
 			log.Printf("skipping %s: %v", h, err)
 			continue
 		}
-		dids = append(dids, did)
+		accounts = append(accounts, account{handle: h, did: did})
 	}
 
 	// Group trackers by PDS.
 	byPDS := map[string]map[string]*RepoTracker{}
-	for _, did := range dids {
-		pds, err := ResolvePDSEndpoint(ctx, did)
+	for _, a := range accounts {
+		pds, err := ResolvePDSEndpoint(ctx, a.did)
 		if err != nil {
-			log.Printf("skipping %s: %v", did, err)
+			log.Printf("skipping %s (%s): %v", a.handle, a.did, err)
 			continue
 		}
 		if byPDS[pds] == nil {
 			byPDS[pds] = map[string]*RepoTracker{}
 		}
-		byPDS[pds][did] = &RepoTracker{did: did, pds: pds, store: store}
+		byPDS[pds][a.did] = &RepoTracker{did: a.did, handle: a.handle, pds: pds, store: store}
 	}
 
 	// One connection per PDS.

@@ -3,7 +3,7 @@ CREATE TABLE repo_state (
   did         text PRIMARY KEY,
   handle      text,
   pds         text NOT NULL,
-  state       text NOT NULL,          -- new / backfilling / synced
+  state       text NOT NULL,    
   rev         text,
   updated_at  timestamptz NOT NULL DEFAULT now()
 );
@@ -11,8 +11,8 @@ CREATE TABLE repo_state (
 -- One row per record (post, like, follow, ...) across all tracked accounts.
 CREATE TABLE records (
   did         text NOT NULL,
-  collection  text NOT NULL,          -- e.g. app.bsky.feed.post
-  rkey        text NOT NULL,          -- the part after the slash in the path
+  collection  text NOT NULL,         
+  rkey        text NOT NULL, 
   cid         text NOT NULL,
   record      jsonb NOT NULL,
   rev         text NOT NULL,
